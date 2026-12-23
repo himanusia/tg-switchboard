@@ -1,0 +1,27 @@
+{
+  "name": "tg-switchboard",
+  "version": "0.1.0",
+  "description": "Agnostic Telegram Forum Topic router, local event bus, and plugin switchboard for sharing one Telegram bot across multiple local tools and AI agents.",
+  "type": "module",
+  "license": "MIT",
+  "bin": {
+    "tg-switchboard": "./bin/tg-switchboard.mjs"
+  },
+  "scripts": {
+    "start": "node ./bin/tg-switchboard.mjs",
+    "test": "node --test test/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "keywords": [
+    "telegram",
+    "bot",
+    "router",
+    "switchboard",
+    "multiplexer",
+    "forum-topics",
+    "orca",
+    "ai-agents"
+  ]
+}

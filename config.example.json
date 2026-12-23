@@ -1,0 +1,66 @@
+{
+  "telegram": {
+    "tokenEnv": "TELEGRAM_BOT_TOKEN",
+    "chatIdEnv": "TELEGRAM_CHAT_ID",
+    "allowedUsersEnv": "TELEGRAM_ALLOWED_USERS",
+    "envFiles": [
+      "~/.config/tg-switchboard/env"
+    ],
+    "pollTimeoutSec": 20
+  },
+  "bus": {
+    "enabled": true,
+    "host": "127.0.0.1",
+    "port": 18790
+  },
+  "defaultRoute": "orca",
+  "routes": [
+    {
+      "id": "orca",
+      "topic": "Orca Command Center",
+      "adapter": "orca",
+      "enabled": true,
+      "options": {
+        "runtimeJson": "~/Library/Application Support/orca/orca-runtime.json",
+        "defaultWorktree": ""
+      }
+    },
+    {
+      "id": "gemini",
+      "topic": "Gemini Command Center",
+      "adapter": "gemini",
+      "enabled": false,
+      "options": {
+        "cliBin": "gemini-desktop-ctl",
+        "defaultChat": "General",
+        "watchdog": {
+          "enabled": false,
+          "intervalMs": 15000,
+          "allowlistFolders": [],
+          "allowOrcaRepl": false
+        }
+      }
+    },
+    {
+      "id": "custom-webhook",
+      "topic": "My Local Agent",
+      "adapter": "webhook",
+      "enabled": false,
+      "options": {
+        "url": "http://127.0.0.1:9000/telegram",
+        "timeoutMs": 30000
+      }
+    },
+    {
+      "id": "shell-helper",
+      "topic": "Shell Helper",
+      "adapter": "cli",
+      "enabled": false,
+      "options": {
+        "command": "/usr/bin/env",
+        "args": ["bash", "-lc", "cat"],
+        "timeoutMs": 30000
+      }
+    }
+  ]
+}
