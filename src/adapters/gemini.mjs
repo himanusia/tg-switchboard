@@ -7,8 +7,10 @@ import { expandHome } from '../config.mjs';
 import { escapeHtml } from '../telegram.mjs';
 
 const run = promisify(execFile);
-// A full window read takes Gemini seconds, so an unchanged sidebar gets one only this often.
-const FULL_READ_EVERY_MS = 60000;
+// A full window read takes seconds and holds up everyone else in Orca's queue. While the sidebar is
+// unchanged, a chat with a running or blocked task gets one a minute, an idle chat one every 5 minutes.
+const FULL_READ_BUSY_MS = 60000;
+const FULL_READ_IDLE_MS = 300000;
 const DANGEROUS_RE = /\b(rm\s+-rf|git\s+push|force|sudo|mkfs|dd\s+if=|shutdown|reboot|drop\s+table)\b/i;
 
 export function classifyApprovalContext(contextText, { allowlistFolders = [], allowOrcaRepl = false } = {}) {
@@ -74,7 +76,8 @@ export function createGeminiAdapter(options = {}) {
           const { chats } = JSON.parse(await runGdc(['list-chats', '--json'], 60000));
           const open = chats.find((c) => c.selected);
           const sidebar = JSON.stringify([open?.title, open?.state]);
-          if (sidebar === lastSidebar && Date.now() - lastFullRead < FULL_READ_EVERY_MS) return;
+          const every = ['in_progress', 'needs_attention'].includes(open?.state) ? FULL_READ_BUSY_MS : FULL_READ_IDLE_MS;
+          if (sidebar === lastSidebar && Date.now() - lastFullRead < every) return;
           const status = JSON.parse(await runGdc(['status', '--json'], 60000));
           lastSidebar = sidebar;
           lastFullRead = Date.now();
