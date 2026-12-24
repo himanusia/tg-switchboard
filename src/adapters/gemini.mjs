@@ -1,10 +1,14 @@
-import { execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import { expandHome } from '../config.mjs';
 import { escapeHtml } from '../telegram.mjs';
 
+const run = promisify(execFile);
+// A full window read takes Gemini seconds, so an unchanged sidebar gets one only this often.
+const FULL_READ_EVERY_MS = 60000;
 const DANGEROUS_RE = /\b(rm\s+-rf|git\s+push|force|sudo|mkfs|dd\s+if=|shutdown|reboot|drop\s+table)\b/i;
 
 export function classifyApprovalContext(contextText, { allowlistFolders = [], allowOrcaRepl = false } = {}) {
@@ -40,12 +44,13 @@ export function createGeminiAdapter(options = {}) {
   const recentAlerts = new Map();
   let watchdogTimer = null;
 
-  function runGdc(args, timeoutMs = 60000) {
+  async function runGdc(args, timeoutMs = 60000) {
     const env = {
       ...process.env,
       PATH: `/opt/homebrew/bin:${path.join(os.homedir(), '.local', 'bin')}:/usr/local/bin:/usr/bin:/bin`,
     };
-    return execFileSync(cliBin, args, { encoding: 'utf8', timeout: timeoutMs, env }).trim();
+    const { stdout } = await run(cliBin, args, { timeout: timeoutMs, maxBuffer: 10 * 1024 * 1024, env });
+    return stdout.trim();
   }
 
   function getAdapterState(ctx) {
@@ -60,13 +65,20 @@ export function createGeminiAdapter(options = {}) {
     startBackground({ route, telegram, log }) {
       if (!watchdogCfg.enabled) return;
       const intervalMs = Number(watchdogCfg.intervalMs || 15000);
-      let busy = false;
+      let lastSidebar = null;
+      let lastFullRead = 0;
+      let lastError = null;
 
-      watchdogTimer = setInterval(async () => {
-        if (busy) return;
-        busy = true;
+      const check = async () => {
         try {
-          const status = JSON.parse(runGdc(['status', '--json'], 20000));
+          const { chats } = JSON.parse(await runGdc(['list-chats', '--json'], 60000));
+          const open = chats.find((c) => c.selected);
+          const sidebar = JSON.stringify([open?.title, open?.state]);
+          if (sidebar === lastSidebar && Date.now() - lastFullRead < FULL_READ_EVERY_MS) return;
+          const status = JSON.parse(await runGdc(['status', '--json'], 60000));
+          lastSidebar = sidebar;
+          lastFullRead = Date.now();
+          lastError = null;
           if (!status.approvalPending) return;
 
           const winTitle = (status.activeChat?.title || status.window?.title || 'Gemini')
@@ -79,17 +91,17 @@ export function createGeminiAdapter(options = {}) {
           const lastAt = recentAlerts.get(sig) || 0;
           if (Date.now() - lastAt < 30000) return;
 
-          const check = classifyApprovalContext(contextText, {
+          const verdict = classifyApprovalContext(contextText, {
             allowlistFolders: watchdogCfg.allowlistFolders || [],
             allowOrcaRepl: Boolean(watchdogCfg.allowOrcaRepl),
           });
 
-          if (check.allowed) {
-            runGdc(['approve', winTitle, '--yes', '--request', request.id, '--json'], 60000);
+          if (verdict.allowed) {
+            await runGdc(['approve', winTitle, '--yes', '--request', request.id, '--json'], 60000);
             recentAlerts.set(sig, Date.now());
-            log(`Gemini Auto-ACC "${winTitle}": ${check.reason}`);
+            log(`Gemini Auto-ACC "${winTitle}": ${verdict.reason}`);
             await telegram
-              .sendMessage(`⚡ <b>Auto-ACC</b> di <b>${escapeHtml(winTitle)}</b>\nAlasan: ${escapeHtml(check.reason)}`, {
+              .sendMessage(`⚡ <b>Auto-ACC</b> di <b>${escapeHtml(winTitle)}</b>\nAlasan: ${escapeHtml(verdict.reason)}`, {
                 threadId: route.threadId,
                 parseMode: 'HTML',
               })
@@ -118,15 +130,18 @@ export function createGeminiAdapter(options = {}) {
               }
             )
             .catch(() => {});
-        } catch {
+        } catch (e) {
+          if (e.message !== lastError) log(`Gemini watchdog: ${e.message}`);
+          lastError = e.message;
         } finally {
-          busy = false;
+          if (watchdogTimer) watchdogTimer = setTimeout(check, intervalMs);
         }
-      }, intervalMs);
+      };
+      watchdogTimer = setTimeout(check, intervalMs);
     },
 
     stopBackground() {
-      if (watchdogTimer) clearInterval(watchdogTimer);
+      clearTimeout(watchdogTimer);
       watchdogTimer = null;
     },
 
@@ -152,14 +167,14 @@ export function createGeminiAdapter(options = {}) {
       }
 
       if (text === '/chats' || text === 'chats') {
-        const raw = runGdc(['list-chats']);
+        const raw = await runGdc(['list-chats']);
         const top = raw.split('\n').slice(0, 18).join('\n');
         await ctx.reply(`<pre>${escapeHtml(top)}</pre>`, { parseMode: 'HTML' });
         return;
       }
 
       if (text === '/status' || text === 'status') {
-        const data = JSON.parse(runGdc(['status', '--json']));
+        const data = JSON.parse(await runGdc(['status', '--json']));
         await ctx.reply(
           `Tab aktif: <b>${escapeHtml(data.activeChat?.title || data.window?.title)}</b>\nModel: ${escapeHtml(data.currentModel || '-')}\nGenerating: ${data.generating ? 'Ya' : 'Tidak'}\nApproval pending: ${data.approvalPending ? '🚩 Ya' : 'Tidak'}\nTarget default: <code>${escapeHtml(st.targetChat)}</code>`,
           { parseMode: 'HTML' }
@@ -180,7 +195,7 @@ export function createGeminiAdapter(options = {}) {
       if (text.startsWith('/spawn ')) {
         const prompt = text.slice('/spawn '.length).trim();
         await ctx.reply('⏳ Membuat sesi Task baru di Gemini Desktop...');
-        const res = JSON.parse(runGdc(['spawn', '--return-to-prev', '--json', prompt], 90000));
+        const res = JSON.parse(await runGdc(['spawn', '--return-to-prev', '--json', prompt], 90000));
         await ctx.reply(
           `✅ Sesi Task baru dibuat: <b>${escapeHtml(res.agent?.chatTitle || 'baru')}</b> (status: ${escapeHtml(res.agent?.status || 'ok')})`,
           { parseMode: 'HTML' }
@@ -193,7 +208,7 @@ export function createGeminiAdapter(options = {}) {
         const args = ['approve'];
         if (tab) args.push(tab);
         args.push('--yes', '--return-to', st.targetChat, '--json');
-        const res = JSON.parse(runGdc(args, 45000));
+        const res = JSON.parse(await runGdc(args, 45000));
         await ctx.reply(
           `✅ ACC berhasil di <b>${escapeHtml(res.windowTitle)}</b> (tombol: ${escapeHtml(res.clicked?.label || 'Allow')})`,
           { parseMode: 'HTML' }
@@ -211,14 +226,14 @@ export function createGeminiAdapter(options = {}) {
         const tab = rest.slice(0, sep).trim();
         const body = rest.slice(sep + 1).trim();
         await ctx.reply(`⏳ Mengirim ke "${escapeHtml(tab)}"...`, { parseMode: 'HTML' });
-        runGdc(['send', '--to', tab, '--json', '--', body], 90000);
-        runGdc(['switch-chat', st.targetChat, '--json'], 30000);
+        await runGdc(['send', '--to', tab, '--json', '--', body], 90000);
+        await runGdc(['switch-chat', st.targetChat, '--json'], 30000);
         await ctx.reply(`✅ Terkirim ke <b>${escapeHtml(tab)}</b>.`, { parseMode: 'HTML' });
         return;
       }
 
       await ctx.reply(`⏳ Meneruskan ke <b>${escapeHtml(st.targetChat)}</b>...`, { parseMode: 'HTML' });
-      const res = JSON.parse(runGdc(['send', '--to', st.targetChat, '--wait', '--timeout', '180000', '--json', '--', text], 270000));
+      const res = JSON.parse(await runGdc(['send', '--to', st.targetChat, '--wait', '--timeout', '180000', '--json', '--', text], 270000));
       if (res.reply) {
         await ctx.reply(res.reply);
       } else {
@@ -248,7 +263,7 @@ export function createGeminiAdapter(options = {}) {
 
       await ctx.telegram.answerCallbackQuery(ctx.cb.id, `Menyetujui di ${item.chatTitle}...`).catch(() => {});
       try {
-        const res = JSON.parse(runGdc(['approve', item.chatTitle, '--yes', '--request', item.requestId, '--json'], 60000));
+        const res = JSON.parse(await runGdc(['approve', item.chatTitle, '--yes', '--request', item.requestId, '--json'], 60000));
         await ctx.telegram
           .sendMessage(
             `✅ <b>ACC berhasil</b> di <b>${escapeHtml(res.windowTitle)}</b> (klik: ${escapeHtml(res.clicked?.label || 'Allow')})`,
