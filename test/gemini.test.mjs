@@ -8,7 +8,7 @@ import { classifyApproval, createGeminiAdapter } from '../src/adapters/gemini.mj
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /** A stand-in for gemini-desktop-ctl whose `status` is slow, like the real one. */
-function fakeCtl(t, { approval = null, slowMs = 500 } = {}) {
+function fakeCtl(t, { approval = null, slowMs = 500, flagged = [], peek = {}, approveFails = false } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tgs-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const log = path.join(dir, 'calls.log');
@@ -20,8 +20,14 @@ function fakeCtl(t, { approval = null, slowMs = 500 } = {}) {
 const fs = require('node:fs');
 const args = process.argv.slice(2);
 fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(args) + '\\n');
-if (args[0] === 'list-chats') console.log(JSON.stringify({ ok: true, chats: [{ title: 'Alpha', selected: true, state: null }] }));
+if (args[0] === 'list-chats') console.log(JSON.stringify({ ok: true, chats: [{ title: 'Alpha', selected: true, state: null }, ...${JSON.stringify(flagged.map((title) => ({ title, selected: false, state: 'needs_attention' })))}] }));
 else if (args[0] === 'status') setTimeout(() => console.log(${JSON.stringify(JSON.stringify(status))}), ${slowMs});
+else if (args[0] === 'approve' && !args.includes('--yes')) {
+  const res = ${JSON.stringify(peek)}[args[1]];
+  console.log(JSON.stringify(res));
+  if (!res.ok) process.exitCode = 1;
+}
+else if (${approveFails}) process.exitCode = 1;
 else console.log(JSON.stringify({ ok: true, windowTitle: 'Alpha', clicked: { label: 'Allow once' } }));
 `,
     { mode: 0o755 }
@@ -68,7 +74,7 @@ test('an ACC tap approves the request that was shown', async (t) => {
   const data = sent[0].replyMarkup.inline_keyboard[0][0].callback_data;
   await adapter.handleCallback({ data, telegram, cb: { id: 'x' } });
   const approve = ctl.calls().find((c) => c[0] === 'approve');
-  assert.deepEqual(approve, ['approve', 'Alpha', '--yes', '--request', 'abc123', '--json']);
+  assert.deepEqual(approve, ['approve', 'Alpha', '--yes', '--request', 'abc123', '--return-to-prev', '--json']);
 });
 
 test('Auto-ACC approves a folder on the list, by the id of that request, and says so', async (t) => {
@@ -76,7 +82,7 @@ test('Auto-ACC approves a folder on the list, by the id of that request, and say
   const { sent } = start(t, ctl);
   for (let i = 0; i < 100 && sent.length === 0; i++) await sleep(50);
   assert.match(sent[0].text, /Auto-ACC/);
-  assert.deepEqual(ctl.calls().find((c) => c[0] === 'approve'), ['approve', 'Alpha', '--yes', '--request', 'abc123', '--json']);
+  assert.deepEqual(ctl.calls().find((c) => c[0] === 'approve'), ['approve', 'Alpha', '--yes', '--request', 'abc123', '--return-to-prev', '--json']);
 });
 
 test('Auto-ACC only covers cards that match a rule as a whole', () => {
@@ -101,4 +107,53 @@ test('Auto-ACC only covers cards that match a rule as a whole', () => {
   assert.equal(ok('Run Command', 'NODE_OPTIONS=--require=/tmp/x.js ' + repl), false);
   assert.equal(classifyApproval(['Allow access to orca?'], {}).allowed, false, 'nothing is allowed without a list');
   assert.equal(classifyApproval(['Run Command', repl], {}).allowed, false);
+});
+
+const card = (request, text) => ({ ok: true, status: 'awaiting_confirmation', buttons: [{ label: 'Allow once' }], request, context: text, parts: [text] });
+const until = async (fn) => {
+  for (let i = 0; i < 200 && !fn(); i++) await sleep(50);
+};
+
+test('flagged chats that are not open are checked too', async (t) => {
+  const ctl = fakeCtl(t, {
+    slowMs: 0,
+    flagged: ['Listed', 'Other', 'Question'],
+    peek: { Listed: card('r1', 'Allow access to orca?'), Other: card('r2', 'Allow access to secrets?'), Question: { ok: false, status: 'no_approval_pending' } },
+  });
+  const { adapter, telegram, sent } = start(t, ctl);
+  await until(() => sent.length >= 3);
+  const approvals = () => ctl.calls().filter((c) => c[0] === 'approve' && c.includes('--yes'));
+  assert.deepEqual(approvals()[0], ['approve', 'Listed', '--yes', '--request', 'r1', '--return-to-prev', '--json']);
+  assert.ok(approvals().every((c) => c[1] === 'Listed'), 'only the listed folder is approved without asking');
+
+  const other = sent.find((m) => /secrets/.test(m.text));
+  assert.match(other.text, /Other/);
+  await adapter.handleCallback({ data: other.replyMarkup.inline_keyboard[0][0].callback_data, telegram, cb: { id: 'x' } });
+  assert.ok(approvals().some((c) => c[1] === 'Other' && c.includes('r2')));
+
+  assert.equal(sent.filter((m) => /Question/.test(m.text)).length, 1);
+});
+
+test('a failed Auto-ACC is handed to the user', async (t) => {
+  const ctl = fakeCtl(t, { slowMs: 0, flagged: ['Listed'], peek: { Listed: card('r1', 'Allow access to orca?') }, approveFails: true });
+  const { sent } = start(t, ctl);
+  await until(() => sent.length > 0);
+  assert.match(sent[0].text, /Butuh ACC/);
+  assert.ok(sent[0].replyMarkup);
+});
+
+test('a flagged chat is opened once, not every round', async (t) => {
+  const ctl = fakeCtl(t, { slowMs: 0, flagged: ['Other'], peek: { Other: card('r2', 'Allow access to secrets?') } });
+  const { sent } = start(t, ctl);
+  await until(() => ctl.calls().filter((c) => c[0] === 'list-chats').length >= 5);
+  assert.equal(ctl.calls().filter((c) => c[0] === 'approve').length, 1);
+  assert.equal(sent.length, 1);
+});
+
+test('a flagged chat that cannot be opened is still reported, once', async (t) => {
+  const ctl = fakeCtl(t, { slowMs: 0, flagged: ['Other', 'Twin', 'Twin'], peek: { Other: { ok: false, error: 'window 7 of Gemini is on another Space' } } });
+  const { sent } = start(t, ctl);
+  await until(() => ctl.calls().filter((c) => c[0] === 'list-chats').length >= 5);
+  assert.deepEqual(sent.map((m) => /<b>(\w+)<\/b>\n/.exec(m.text)?.[1]).sort(), ['Other', 'Twin']);
+  assert.ok(!ctl.calls().some((c) => c[1] === 'Twin'), 'two chats with one title cannot be told apart');
 });
