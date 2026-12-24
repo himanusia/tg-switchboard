@@ -5,7 +5,6 @@ import { SwitchboardRouter, isAuthorized } from '../src/router.mjs';
 import { LocalBus } from '../src/bus.mjs';
 import { createWebhookAdapter } from '../src/adapters/webhook.mjs';
 import { createCliAdapter } from '../src/adapters/cli.mjs';
-import { classifyApprovalContext } from '../src/adapters/gemini.mjs';
 
 function makeMockTelegram() {
   const sent = [];
@@ -148,12 +147,4 @@ test('LocalBus serves /health, /routes, and POST /send', async () => {
   } finally {
     await bus.stop();
   }
-});
-
-test('gemini adapter safety classifier allows allowlisted folders and blocks dangerous commands', () => {
-  const opts = { allowlistFolders: ['orca', 'my-app'], allowOrcaRepl: true };
-  assert.equal(classifyApprovalContext('Allow access to orca, my-app?', opts).allowed, true);
-  assert.equal(classifyApprovalContext('Allow access to unknown-secret-dir?', opts).allowed, false);
-  assert.equal(classifyApprovalContext('ORCA_RUNTIME_JSON=/x node /tmp/orca-rpc.js repl', opts).allowed, true);
-  assert.equal(classifyApprovalContext('rm -rf /tmp/foo && ORCA_RUNTIME_JSON=1 orca-rpc.js repl', opts).allowed, false);
 });

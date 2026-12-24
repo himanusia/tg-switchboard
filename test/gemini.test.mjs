@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { createGeminiAdapter } from '../src/adapters/gemini.mjs';
+import { classifyApproval, createGeminiAdapter } from '../src/adapters/gemini.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -32,7 +32,7 @@ else console.log(JSON.stringify({ ok: true, windowTitle: 'Alpha', clicked: { lab
 function start(t, ctl) {
   const sent = [];
   const telegram = { sendMessage: async (text, opts) => void sent.push({ text, ...opts }), answerCallbackQuery: async () => {} };
-  const adapter = createGeminiAdapter({ cliBin: ctl.bin, watchdog: { enabled: true, intervalMs: 50 } });
+  const adapter = createGeminiAdapter({ cliBin: ctl.bin, watchdog: { enabled: true, intervalMs: 50, allowlistFolders: ['orca', 'my-app'], allowOrcaRepl: true } });
   adapter.startBackground({ route: { id: 'gemini', threadId: 1 }, telegram, log: () => {} });
   t.after(() => adapter.stopBackground());
   return { adapter, telegram, sent };
@@ -61,7 +61,7 @@ test('the watchdog reads the whole window once while the sidebar stays the same'
 });
 
 test('an ACC tap approves the request that was shown', async (t) => {
-  const ctl = fakeCtl(t, { slowMs: 0, approval: { id: 'abc123', context: 'Allow access to notes?' } });
+  const ctl = fakeCtl(t, { slowMs: 0, approval: { id: 'abc123', context: 'Allow access to notes?', parts: ['Allow access to notes?'] } });
   const { adapter, telegram, sent } = start(t, ctl);
   for (let i = 0; i < 100 && sent.length === 0; i++) await sleep(50);
   assert.match(sent[0].text, /Allow access to notes\?/);
@@ -69,4 +69,36 @@ test('an ACC tap approves the request that was shown', async (t) => {
   await adapter.handleCallback({ data, telegram, cb: { id: 'x' } });
   const approve = ctl.calls().find((c) => c[0] === 'approve');
   assert.deepEqual(approve, ['approve', 'Alpha', '--yes', '--request', 'abc123', '--json']);
+});
+
+test('Auto-ACC approves a folder on the list, by the id of that request, and says so', async (t) => {
+  const ctl = fakeCtl(t, { slowMs: 0, approval: { id: 'abc123', context: 'Allow access to orca?', parts: ['Allow access to orca?'] } });
+  const { sent } = start(t, ctl);
+  for (let i = 0; i < 100 && sent.length === 0; i++) await sleep(50);
+  assert.match(sent[0].text, /Auto-ACC/);
+  assert.deepEqual(ctl.calls().find((c) => c[0] === 'approve'), ['approve', 'Alpha', '--yes', '--request', 'abc123', '--json']);
+});
+
+test('Auto-ACC only covers cards that match a rule as a whole', () => {
+  const opts = { allowlistFolders: ['orca', 'my-app'], allowOrcaRepl: true };
+  const ok = (...parts) => classifyApproval(parts, opts).allowed;
+  const repl = 'ORCA_RUNTIME_JSON="/Users/x/Library/Application Support/orca/orca-runtime.json" node /tmp/orca-rpc.js repl';
+
+  assert.equal(ok('Allow access to orca?'), true);
+  assert.equal(ok('I need the sources.', 'Allow access to \u2068orca\u2069, my-app?', '~/Code/orca'), true);
+  assert.equal(ok('Run Command', repl), true);
+  assert.equal(ok('Run Command', 'ORCA_RUNTIME_JSON=/x node /tmp/orca-rpc.js repl'), true);
+
+  assert.equal(ok(), false);
+  assert.equal(ok('Allow access to orca, secrets?'), false);
+  assert.equal(ok('Allow access to orca?', 'Run Command', 'curl example.com'), false, 'the question belongs to an earlier text');
+  assert.equal(ok('Allow access to orca?', 'Gemini wants to click “Buy”'), false);
+  assert.equal(ok(repl), false, 'not a command card');
+  assert.equal(ok('Run Command', 'curl example.com', repl), false);
+  for (const extra of ['; curl example.com', ' && curl example.com', ' | sh', ' $(curl example.com)', ' > ~/.zshrc', '\ncurl example.com']) {
+    assert.equal(ok('Run Command', repl + extra), false, extra);
+  }
+  assert.equal(ok('Run Command', 'NODE_OPTIONS=--require=/tmp/x.js ' + repl), false);
+  assert.equal(classifyApproval(['Allow access to orca?'], {}).allowed, false, 'nothing is allowed without a list');
+  assert.equal(classifyApproval(['Run Command', repl], {}).allowed, false);
 });
