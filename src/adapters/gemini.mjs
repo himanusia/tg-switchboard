@@ -73,7 +73,8 @@ export function createGeminiAdapter(options = {}) {
             .replace(/^Gemini\s+[—-]\s+/i, '')
             .trim();
           const buttons = status.approvalButtons || [];
-          const contextText = status.approvalContext || buttons.map((b) => b.label).join(' | ');
+          const contextText = buttons.map((b) => b.label).join(' | ');
+          const request = status.approvalRequest;
           const sig = `${winTitle}::${buttons[0]?.label || ''}::${contextText.slice(0, 120)}`;
           const lastAt = recentAlerts.get(sig) || 0;
           if (Date.now() - lastAt < 30000) return;
@@ -84,7 +85,7 @@ export function createGeminiAdapter(options = {}) {
           });
 
           if (check.allowed) {
-            runGdc(['approve', winTitle, '--yes', '--json'], 35000);
+            runGdc(['approve', winTitle, '--yes', '--request', request.id, '--json'], 60000);
             recentAlerts.set(sig, Date.now());
             log(`Gemini Auto-ACC "${winTitle}": ${check.reason}`);
             await telegram
@@ -98,11 +99,11 @@ export function createGeminiAdapter(options = {}) {
 
           recentAlerts.set(sig, Date.now());
           const reqId = crypto.randomBytes(4).toString('hex');
-          pendingApprovals.set(reqId, { chatTitle: winTitle, contextText, createdAt: Date.now() });
+          pendingApprovals.set(reqId, { chatTitle: winTitle, requestId: request.id, createdAt: Date.now() });
           const labels = buttons.map((b) => b.label).join(', ') || 'Allow';
           await telegram
             .sendMessage(
-              `🚩 <b>Butuh ACC</b> di <b>${escapeHtml(winTitle)}</b>\nTombol: [${escapeHtml(labels)}]\nKonteks: ${escapeHtml(contextText.slice(0, 350))}`,
+              `🚩 <b>Butuh ACC</b> di <b>${escapeHtml(winTitle)}</b>\nTombol: [${escapeHtml(labels)}]\nKonteks: ${escapeHtml(request.context.slice(0, 700))}`,
               {
                 threadId: route.threadId,
                 parseMode: 'HTML',
@@ -210,16 +211,14 @@ export function createGeminiAdapter(options = {}) {
         const tab = rest.slice(0, sep).trim();
         const body = rest.slice(sep + 1).trim();
         await ctx.reply(`⏳ Mengirim ke "${escapeHtml(tab)}"...`, { parseMode: 'HTML' });
-        runGdc(['switch-chat', tab, '--json'], 30000);
-        runGdc(['send', '--json', body], 45000);
+        runGdc(['send', '--to', tab, '--json', '--', body], 90000);
         runGdc(['switch-chat', st.targetChat, '--json'], 30000);
         await ctx.reply(`✅ Terkirim ke <b>${escapeHtml(tab)}</b>.`, { parseMode: 'HTML' });
         return;
       }
 
       await ctx.reply(`⏳ Meneruskan ke <b>${escapeHtml(st.targetChat)}</b>...`, { parseMode: 'HTML' });
-      runGdc(['switch-chat', st.targetChat, '--json'], 30000);
-      const res = JSON.parse(runGdc(['send', '--wait', '--timeout', '180000', '--json', text], 200000));
+      const res = JSON.parse(runGdc(['send', '--to', st.targetChat, '--wait', '--timeout', '180000', '--json', '--', text], 270000));
       if (res.reply) {
         await ctx.reply(res.reply);
       } else {
@@ -249,7 +248,7 @@ export function createGeminiAdapter(options = {}) {
 
       await ctx.telegram.answerCallbackQuery(ctx.cb.id, `Menyetujui di ${item.chatTitle}...`).catch(() => {});
       try {
-        const res = JSON.parse(runGdc(['approve', item.chatTitle, '--yes', '--json'], 45000));
+        const res = JSON.parse(runGdc(['approve', item.chatTitle, '--yes', '--request', item.requestId, '--json'], 60000));
         await ctx.telegram
           .sendMessage(
             `✅ <b>ACC berhasil</b> di <b>${escapeHtml(res.windowTitle)}</b> (klik: ${escapeHtml(res.clicked?.label || 'Allow')})`,
