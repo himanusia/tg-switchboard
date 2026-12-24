@@ -25,7 +25,7 @@ Telegram Bot (@your_bot, single getUpdates poller)
   - `webhook` — Forward incoming messages to any local HTTP service and relay JSON/text replies back.
   - `cli` — Pipe incoming messages to any local script or CLI tool via stdin/env and return stdout.
   - `orca` — Control local Orca workspaces, worktrees, and terminals directly over Orca's Unix-socket RPC (`status`, `worktrees`, `terminals`, `use`, `read`, `send`, `exec`).
-  - `gemini` — Optional bridge for Gemini Desktop (`gemini-desktop-ctl`) with configurable Auto-ACC allowlist watchdog and inline Telegram `✅ ACC` / `❌ Tolak` buttons.
+  - `gemini` — Optional bridge for Gemini Desktop (`gemini-desktop-ctl`) with configurable Auto-ACC allowlist watchdog for all chats flagged "Needs attention" (it opens a flagged chat briefly to read the card, then switches back) and inline Telegram `✅ ACC` / `❌ Tolak` buttons.
 - **Local HTTP & SSE Bus:** Any local script can send messages (`POST /send`) or subscribe to incoming topic updates (`GET /events?threadId=...`) without touching Telegram API directly.
 - **Zero external dependencies:** Pure Node.js 18+ ESM.
 
