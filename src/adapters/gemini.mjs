@@ -11,31 +11,28 @@ const run = promisify(execFile);
 // unchanged, a chat with a running or blocked task gets one a minute, an idle chat one every 5 minutes.
 const FULL_READ_BUSY_MS = 60000;
 const FULL_READ_IDLE_MS = 300000;
-const DANGEROUS_RE = /\b(rm\s+-rf|git\s+push|force|sudo|mkfs|dd\s+if=|shutdown|reboot|drop\s+table)\b/i;
+const ORCA_REPL_RE =
+  /^ORCA_RUNTIME_JSON=("[^"$`\\\n]*"|'[^'\n]*'|[\w./~-]+) +([\w./~-]*\/)?node +([\w./~-]*\/)?orca-rpc\.js +repl( +[\w./~=-]+)*$/;
 
-export function classifyApprovalContext(contextText, { allowlistFolders = [], allowOrcaRepl = false } = {}) {
-  const ctx = String(contextText || '');
-  if (!ctx || DANGEROUS_RE.test(ctx)) {
-    return { allowed: false, reason: 'unsafe_or_empty' };
-  }
+/**
+ * Whether a permission card may be approved without asking. `parts` are its texts from top to bottom, possibly
+ * after some text of the chat itself, so a rule has to match the texts right above the buttons, in full.
+ */
+export function classifyApproval(parts = [], { allowlistFolders = [], allowOrcaRepl = false } = {}) {
+  const texts = parts.map((t) => String(t).replace(/[\u2066-\u2069]/g, '').trim());
 
-  if (allowOrcaRepl && /orca-rpc\.js\s+repl/i.test(ctx) && /ORCA_RUNTIME_JSON/i.test(ctx)) {
+  if (allowOrcaRepl && /^run command$/i.test(texts.at(-2) || '') && ORCA_REPL_RE.test(texts.at(-1))) {
     return { allowed: true, reason: 'Orca REPL persistent bridge' };
   }
 
-  const normalizedAllowed = allowlistFolders.map((f) => String(f).toLowerCase());
-  const folderMatch = ctx.match(/Allow access to\s+([^?]+)\?/i);
-  if (folderMatch && normalizedAllowed.length > 0) {
-    const requested = folderMatch[1]
-      .split(',')
-      .map((s) => s.replace(/[\u2068\u2069]/g, '').trim().toLowerCase())
-      .filter(Boolean);
-    if (requested.length > 0 && requested.every((f) => normalizedAllowed.includes(f))) {
-      return { allowed: true, reason: `Folder akses (${requested.join(', ')})` };
-    }
-  }
+  // The folder question may be followed by the folder's path, but by nothing else.
+  const card = [...texts];
+  while (card.length > 1 && /^[~/][^\n]*$/.test(card.at(-1))) card.pop();
+  const folders = card.at(-1)?.match(/^Allow access to ([^?\n]+)\?$/i)?.[1].split(',').map((f) => f.trim().toLowerCase());
+  const listed = new Set(allowlistFolders.map((f) => String(f).toLowerCase()));
+  if (folders?.every((f) => listed.has(f))) return { allowed: true, reason: `Folder akses (${folders.join(', ')})` };
 
-  return { allowed: false, reason: 'requires_manual_confirm' };
+  return { allowed: false };
 }
 
 export function createGeminiAdapter(options = {}) {
@@ -88,20 +85,19 @@ export function createGeminiAdapter(options = {}) {
             .replace(/^Gemini\s+[—-]\s+/i, '')
             .trim();
           const buttons = status.approvalButtons || [];
-          const contextText = buttons.map((b) => b.label).join(' | ');
           const request = status.approvalRequest;
-          const sig = `${winTitle}::${buttons[0]?.label || ''}::${contextText.slice(0, 120)}`;
+          const sig = `${winTitle}::${request.id}`;
           const lastAt = recentAlerts.get(sig) || 0;
           if (Date.now() - lastAt < 30000) return;
 
-          const verdict = classifyApprovalContext(contextText, {
+          const verdict = classifyApproval(request.parts, {
             allowlistFolders: watchdogCfg.allowlistFolders || [],
             allowOrcaRepl: Boolean(watchdogCfg.allowOrcaRepl),
           });
 
           if (verdict.allowed) {
             await runGdc(['approve', winTitle, '--yes', '--request', request.id, '--json'], 60000);
-            recentAlerts.set(sig, Date.now());
+            lastSidebar = null; // the next card of the same task may come right after
             log(`Gemini Auto-ACC "${winTitle}": ${verdict.reason}`);
             await telegram
               .sendMessage(`⚡ <b>Auto-ACC</b> di <b>${escapeHtml(winTitle)}</b>\nAlasan: ${escapeHtml(verdict.reason)}`, {
