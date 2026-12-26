@@ -213,3 +213,17 @@ test('the folder card as Gemini shows it now follows the folder rule', () => {
   assert.equal(classifyApproval(card('loop-tegang', 'secrets'), rules).allowed, false);
   assert.equal(classifyApproval(['Let Gemini run this task on a remote computer with network access?', 'Allow access to loop-tegang?', 'curl x'], rules).allowed, false);
 });
+
+test('a remote script is approved only when it just works on its own files', () => {
+  const note = 'This chat includes information from your Mac. Because your remote computer has network access, Gemini could reach websites.';
+  const ok = (script, extra = [note], on = true) =>
+    classifyApproval(['Let Gemini run this task on a remote computer with network access?', script, ...extra], { allowPlainScripts: on }).allowed;
+  const crop = "python3 - << 'EOF' from PIL import Image im = Image.open(\"a.png\") im.crop((0, 0, 5, 5)).save(\"b.png\", \"PNG\") EOF";
+  assert.equal(ok(crop), true);
+  assert.equal(ok(crop, [note], false), false);
+  assert.equal(ok(crop, [note, 'Something new']), false);
+  assert.equal(ok('ls -la /home'), false);
+  for (const bad of ['import requests', 'import os; os.system("x")', 'p.unlink()', 'shutil.rmtree(p)', 'open("/x/.env")', 'url = "https://x.y"', 'subprocess.run(["x"])'])
+    assert.equal(ok(`python3 - << 'EOF' ${bad} EOF`), false, bad);
+  assert.equal(ok(`${crop} && curl x`), false);
+});

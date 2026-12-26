@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -18,15 +19,30 @@ const RETRY_OPEN_MS = 60000;
 const ORCA_REPL_RE =
   /^ORCA_RUNTIME_JSON=("[^"$`\\\n]*"|'[^'\n]*'|[\w./~-]+) +([\w./~-]*\/)?node +([\w./~-]*\/)?orca-rpc\.js +repl( +[\w./~=-]+)*$/;
 
+const REMOTE_RE = /^Let Gemini run this task on a remote computer with network access\?$/i;
+const REMOTE_NOTE_RE = /^This chat includes information from your Mac\. Because your remote computer has network access/i;
+const PLAIN_SCRIPT_RE = /^python3 - ?<< ?'?(EOF|PY)'?\s[\s\S]*\s\1$/;
+const RISKY_SCRIPT_RE =
+  /https?:|ftp|\.env|\.ssh|\b(requests|urllib|httpx?|aiohttp|socket|smtplib|paramiko|boto3?|subprocess|system|popen|exec|eval|compile|__import__|importlib|ctypes|pickle|environ|getenv|curl|wget|ssh|scp|rsync|git|pip|unlink|remove|rmdir|rmtree|rename|token|secret|password|passwd|api_?key|credential|cookie|keychain)\b/i;
+
 /**
  * Whether a permission card may be approved without asking. `parts` are its texts from top to bottom, possibly
  * after some text of the chat itself, so a rule has to match the texts right above the buttons, in full.
  */
-export function classifyApproval(parts = [], { allowlistFolders = [], allowOrcaRepl = false } = {}) {
+export function classifyApproval(parts = [], { allowlistFolders = [], allowOrcaRepl = false, allowPlainScripts = false } = {}) {
   const texts = parts.map((t) => String(t).replace(/[\u2066-\u2069]/g, '').trim());
 
   if (allowOrcaRepl && /^run command$/i.test(texts.at(-2) || '') && ORCA_REPL_RE.test(texts.at(-1))) {
     return { allowed: true, reason: 'Orca REPL persistent bridge' };
+  }
+
+  // A script on Gemini's own remote computer that only works on its files: no network, no deleting, no secrets, no
+  // other program. Anything the pattern does not know is asked, so a false alarm costs one question.
+  const ask = texts.findIndex((t) => REMOTE_RE.test(t));
+  if (allowPlainScripts && ask !== -1) {
+    const [script, ...rest] = texts.slice(ask + 1);
+    const wellFormed = PLAIN_SCRIPT_RE.test(script || '') && rest.every((t) => REMOTE_NOTE_RE.test(t));
+    return wellFormed && !RISKY_SCRIPT_RE.test(script) ? { allowed: true, reason: 'Skrip biasa di komputer Gemini' } : { allowed: false };
   }
 
   // The folder question may be followed by Gemini's line that repeats the same folders, or by the folder's path, but
@@ -107,7 +123,20 @@ export function createGeminiAdapter(options = {}) {
       persist = saveState;
       if (!watchdogCfg.enabled) return;
       const intervalMs = Number(watchdogCfg.intervalMs || 15000);
-      const rules = { allowlistFolders: watchdogCfg.allowlistFolders || [], allowOrcaRepl: Boolean(watchdogCfg.allowOrcaRepl) };
+      // Every folder inside a `workFolders` directory is a work folder, also one made after the daemon started.
+      const workFolders = () =>
+        (watchdogCfg.workFolders || []).flatMap((dir) => {
+          try {
+            return fs.readdirSync(expandHome(dir), { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name);
+          } catch {
+            return [];
+          }
+        });
+      const rules = () => ({
+        allowlistFolders: [...(watchdogCfg.allowlistFolders || []), ...workFolders()],
+        allowOrcaRepl: Boolean(watchdogCfg.allowOrcaRepl),
+        allowPlainScripts: Boolean(watchdogCfg.allowPlainScripts),
+      });
       let lastSidebar = null;
       let lastFullRead = 0;
       let lastError = null;
@@ -117,7 +146,7 @@ export function createGeminiAdapter(options = {}) {
 
       /** Approves the card if a rule covers it, else asks on Telegram. Returns whether it was approved. */
       const handleCard = async (title, { id, context, parts }, buttons) => {
-        const verdict = classifyApproval(parts, rules);
+        const verdict = classifyApproval(parts, rules());
         if (verdict.allowed) {
           try {
             await runGdc(approveArgs(title, id), APPROVE_TIMEOUT_MS);
