@@ -25,24 +25,47 @@ const PLAIN_SCRIPT_RE = /^python3 - ?<< ?'?(EOF|PY)'?\s[\s\S]*\s\1$/;
 const RISKY_SCRIPT_RE =
   /https?:|ftp|\.env|\.ssh|\b(requests|urllib|httpx?|aiohttp|socket|smtplib|paramiko|boto3?|subprocess|system|popen|exec|eval|compile|__import__|importlib|ctypes|pickle|environ|getenv|curl|wget|ssh|scp|rsync|git|pip|unlink|remove|rmdir|rmtree|rename|token|secret|password|passwd|api_?key|credential|cookie|keychain)\b/i;
 
+// Internet is allowed by default. What still asks: secrets, the owner's own data, sending something out, deleting,
+// logging in to another machine, and code that hides what it runs. Only the visible text can be checked.
+const SECRET_RE =
+  /\.env\b|\.ssh\b|\.npmrc|\.netrc|\.aws\b|id_rsa|\/Users\/|\b(environ|getenv|printenv|\w*token|\w*secret|password|passwd|\w*api_?key|credentials?|cookies?|keychain|authorization|bearer|himhim\w*|himanusia)\b/i;
+const DELETE_RE = /\b(rm|unlink|rmdir|rmtree|shred|mkfs|removedirs|delete)\b|\bos\.remove\b|\bpurge\b/i;
+const SEND_RE =
+  /\b(POST|PUT|PATCH)\b|\.(post|put|patch|sendall|sendto)\(|\b(files|data|json|body)\s*=\s*[^=\n]*\b(open|read|requests?|urlencode)\b|\b(urlopen|Request)\([^)\n]*\bdata\s*=|\bcurl\b[^\n|;&]*\s(-[a-zA-Z]*[dFTu]\b|-d\S|--(data|form|upload|json|user)\S*)|--post-(data|file)|\b(smtplib|ftplib|paramiko|socket|ssh|scp|sftp|rsync|nc|ncat|telnet|sendmail|webhook)\b|\bgit\s+push\b/;
+const HIDDEN_RE = /\b(eval|exec|__import__|importlib|ctypes|pickle|marshal|base64|b64decode|fromhex|xxd)\b|\|\s*(sudo\s+)?(ba|z|da)?sh\b|\|\s*python3?\s*(-\s*)?($|[\n;&|])|<\(/i;
+const harmless = (cmd) => ![SECRET_RE, DELETE_RE, SEND_RE, HIDDEN_RE].some((re) => re.test(cmd));
+
+// One Orca command, with nothing chained to it, substituted in it or written to a file.
+const ORCA_COMMAND_RE =
+  /^(ORCA_RUNTIME_JSON=("[^"$`\\\n]*"|'[^'\n]*'|[\w./~-]+) +)?([\w./~-]*\/)?(orca|node +([\w./~-]*\/)?orca-rpc\.js)( +("[^"$`\\]*"|'[^']*'|[\w./~=:,@%+-]+))+$/;
+const ORCA_REMOVE_RE = /\b(remove|kill|reset|destroy|close|stop)\b/i;
+
 /**
  * Whether a permission card may be approved without asking. `parts` are its texts from top to bottom, possibly
  * after some text of the chat itself, so a rule has to match the texts right above the buttons, in full.
  */
-export function classifyApproval(parts = [], { allowlistFolders = [], allowOrcaRepl = false, allowPlainScripts = false } = {}) {
+export function classifyApproval(parts = [], { allowlistFolders = [], allowOrcaRepl = false, allowOrcaCommands = false, allowPlainScripts = false, allowInternet = false } = {}) {
   const texts = parts.map((t) => String(t).replace(/[\u2066-\u2069]/g, '').trim());
 
   if (allowOrcaRepl && /^run command$/i.test(texts.at(-2) || '') && ORCA_REPL_RE.test(texts.at(-1))) {
     return { allowed: true, reason: 'Orca REPL persistent bridge' };
   }
 
+  if (allowOrcaCommands && /^run command$/i.test(texts.at(-2) || '') && ORCA_COMMAND_RE.test(texts.at(-1))) {
+    const cmd = texts.at(-1).replace(/^ORCA_RUNTIME_JSON=("[^"]*"|'[^']*'|\S+) +/, '');
+    if (harmless(cmd) && !ORCA_REMOVE_RE.test(cmd)) return { allowed: true, reason: 'Perintah Orca' };
+  }
+
   // A script on Gemini's own remote computer that only works on its files: no network, no deleting, no secrets, no
   // other program. Anything the pattern does not know is asked, so a false alarm costs one question.
   const ask = texts.findIndex((t) => REMOTE_RE.test(t));
-  if (allowPlainScripts && ask !== -1) {
+  if ((allowPlainScripts || allowInternet) && ask !== -1) {
     const [script, ...rest] = texts.slice(ask + 1);
+    if (allowInternet && script && !REMOTE_NOTE_RE.test(script) && rest.every((t) => REMOTE_NOTE_RE.test(t)) && harmless(script)) {
+      return { allowed: true, reason: 'Internet di komputer Gemini' };
+    }
     const wellFormed = PLAIN_SCRIPT_RE.test(script || '') && rest.every((t) => REMOTE_NOTE_RE.test(t));
-    return wellFormed && !RISKY_SCRIPT_RE.test(script) ? { allowed: true, reason: 'Skrip biasa di komputer Gemini' } : { allowed: false };
+    return allowPlainScripts && wellFormed && !RISKY_SCRIPT_RE.test(script) ? { allowed: true, reason: 'Skrip biasa di komputer Gemini' } : { allowed: false };
   }
 
   // The folder question may be followed by Gemini's line that repeats the same folders, or by the folder's path, but
@@ -135,7 +158,9 @@ export function createGeminiAdapter(options = {}) {
       const rules = () => ({
         allowlistFolders: [...(watchdogCfg.allowlistFolders || []), ...workFolders()],
         allowOrcaRepl: Boolean(watchdogCfg.allowOrcaRepl),
+        allowOrcaCommands: Boolean(watchdogCfg.allowOrcaCommands),
         allowPlainScripts: Boolean(watchdogCfg.allowPlainScripts),
+        allowInternet: Boolean(watchdogCfg.allowInternet),
       });
       let lastSidebar = null;
       let lastFullRead = 0;
