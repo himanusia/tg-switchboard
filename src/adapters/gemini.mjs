@@ -29,10 +29,15 @@ export function classifyApproval(parts = [], { allowlistFolders = [], allowOrcaR
     return { allowed: true, reason: 'Orca REPL persistent bridge' };
   }
 
-  // The folder question may be followed by the folder's path, but by nothing else.
+  // The folder question may be followed by Gemini's line that repeats the same folders, or by the folder's path, but
+  // by nothing else.
+  const names = (t, re) => t?.match(re)?.[1].split(',').map((f) => f.trim().toLowerCase());
   const card = [...texts];
+  const repeated = names(card.at(-1), /^Allow Gemini to see and control ([^?\n]+) to complete your task\?( Learn more)?$/i);
+  if (repeated) card.pop();
   while (card.length > 1 && /^[~/][^\n]*$/.test(card.at(-1))) card.pop();
-  const folders = card.at(-1)?.match(/^Allow access to ([^?\n]+)\?$/i)?.[1].split(',').map((f) => f.trim().toLowerCase());
+  const folders = names(card.at(-1), /^Allow access to ([^?\n]+)\?$/i);
+  if (repeated && String(repeated) !== String(folders)) return { allowed: false };
   const listed = new Set(allowlistFolders.map((f) => String(f).toLowerCase()));
   if (folders?.every((f) => listed.has(f))) return { allowed: true, reason: `Folder akses (${folders.join(', ')})` };
 

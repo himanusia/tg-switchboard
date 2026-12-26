@@ -203,3 +203,13 @@ test('a flagged chat that cannot be opened is still reported, once', async (t) =
   assert.deepEqual(sent.map((m) => /<b>(\w+)<\/b>\n/.exec(m.text)?.[1]).sort(), ['Other', 'Twin']);
   assert.ok(!ctl.calls().some((c) => c[1] === 'Twin'), 'two chats with one title cannot be told apart');
 });
+
+test('the folder card as Gemini shows it now follows the folder rule', () => {
+  const rules = { allowlistFolders: ['loop-tegang', 'karakter-b'] };
+  const card = (asked, repeated) => ['Text: Membaca tugas', `Allow access to \u2068${asked}\u2069?`, `Allow Gemini to see and control \u2068${repeated}\u2069 to complete your task? Learn more`];
+  assert.equal(classifyApproval(card('loop-tegang', 'loop-tegang'), rules).allowed, true);
+  assert.equal(classifyApproval(card('loop-tegang\u2069, \u2068karakter-b', 'loop-tegang\u2069, \u2068karakter-b'), rules).allowed, true);
+  assert.equal(classifyApproval(card('secrets', 'secrets'), rules).allowed, false);
+  assert.equal(classifyApproval(card('loop-tegang', 'secrets'), rules).allowed, false);
+  assert.equal(classifyApproval(['Let Gemini run this task on a remote computer with network access?', 'Allow access to loop-tegang?', 'curl x'], rules).allowed, false);
+});
