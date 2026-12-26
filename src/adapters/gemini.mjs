@@ -45,8 +45,10 @@ export function createGeminiAdapter(options = {}) {
   const cliBin = expandHome(options.cliBin || path.join(os.homedir(), '.local', 'bin', 'gemini-desktop-ctl'));
   const defaultChat = options.defaultChat || 'Ringkasan Riwayat Percakapan';
   const watchdogCfg = options.watchdog || {};
-  const pendingApprovals = new Map();
-  const recentAlerts = new Map();
+  // One Telegram message per thing that waits, gone as soon as it is settled, by whomever. Kept in the state file, so
+  // buttons and cleanup outlive a restart. { reqId, chatTitle, requestId (null: a question), messageId, at, rejected }
+  let cards = [];
+  let persist = () => {};
   const flagged = new Map(); // title of a flagged chat that is not open -> when to look at it again
   let watchdogTimer = null;
 
@@ -80,8 +82,24 @@ export function createGeminiAdapter(options = {}) {
     return ctx.state.adapterState[ctx.route.id];
   }
 
+  async function drop(telegram, card) {
+    cards.splice(cards.indexOf(card), 1);
+    persist();
+    if (card.messageId) await telegram.removeMessage(card.messageId).catch(() => {});
+  }
+
+  /** What waited in this chat is settled, except the request that is still on screen. */
+  async function settle(telegram, title, keepRequest = undefined) {
+    for (const card of cards.filter((c) => c.chatTitle === title && c.requestId !== keepRequest && !c.busy)) await drop(telegram, card);
+  }
+
   return {
-    startBackground({ route, telegram, log }) {
+    startBackground({ route, telegram, state = {}, saveState = () => {}, log }) {
+      state.adapterState ||= {};
+      const saved = (state.adapterState[route.id] ||= { targetChat: defaultChat });
+      cards = saved.cards ||= [];
+      for (const card of cards) delete card.busy;
+      persist = saveState;
       if (!watchdogCfg.enabled) return;
       const intervalMs = Number(watchdogCfg.intervalMs || 15000);
       const rules = { allowlistFolders: watchdogCfg.allowlistFolders || [], allowOrcaRepl: Boolean(watchdogCfg.allowOrcaRepl) };
@@ -99,19 +117,19 @@ export function createGeminiAdapter(options = {}) {
           try {
             await runGdc(approveArgs(title, id), APPROVE_TIMEOUT_MS);
             log(`Gemini Auto-ACC "${title}": ${verdict.reason}`);
-            await tell(`⚡ <b>Auto-ACC</b> di <b>${escapeHtml(title)}</b>\nAlasan: ${escapeHtml(verdict.reason)}`);
+            await settle(telegram, title);
             return true;
           } catch (e) {
             log(`Gemini Auto-ACC failed in "${title}": ${e.message}`);
           }
         }
-        const sig = `${title}::${id}`;
-        if (Date.now() - (recentAlerts.get(sig) || 0) < REMIND_EVERY_MS) return false;
-        recentAlerts.set(sig, Date.now());
+        await settle(telegram, title, id);
+        const known = cards.find((c) => c.chatTitle === title && c.requestId === id);
+        if (known && (known.rejected || known.busy || Date.now() - known.at < REMIND_EVERY_MS)) return false;
+        if (known) await drop(telegram, known); // the reminder replaces it
         const reqId = crypto.randomBytes(4).toString('hex');
-        pendingApprovals.set(reqId, { chatTitle: title, requestId: id, createdAt: Date.now() });
         const labels = buttons.map((b) => b.label).join(', ') || 'Allow';
-        await tell(
+        const sent = await tell(
           `🚩 <b>Butuh ACC</b> di <b>${escapeHtml(title)}</b>\nTombol: [${escapeHtml(labels)}]\nKonteks: ${escapeHtml(context.slice(0, 700))}`,
           {
             replyMarkup: {
@@ -124,6 +142,8 @@ export function createGeminiAdapter(options = {}) {
             },
           }
         );
+        cards.push({ reqId, chatTitle: title, requestId: id, messageId: sent?.result?.message_id ?? null, at: Date.now() });
+        persist();
         return false;
       };
 
@@ -134,8 +154,8 @@ export function createGeminiAdapter(options = {}) {
         const status = JSON.parse(await runGdc(['status', '--json'], 60000));
         lastSidebar = sidebar;
         lastFullRead = Date.now();
-        if (!status.approvalPending) return;
         const title = (status.activeChat?.title || status.window?.title || 'Gemini').replace(/^Gemini\s+[—-]\s+/i, '').trim();
+        if (!status.approvalPending) return settle(telegram, title);
         // The next card of the same task may come right after an approval.
         if (await handleCard(title, status.approvalRequest, status.approvalButtons || [])) lastSidebar = null;
       };
@@ -145,15 +165,19 @@ export function createGeminiAdapter(options = {}) {
         const known = flagged.get(title);
         if (known && Date.now() < known.nextLook) return;
         const problem = async (why, retryMs) => {
-          flagged.set(title, { nextLook: Date.now() + retryMs, told: true });
-          if (!known?.told) await tell(`🚩 <b>Butuh perhatian</b> di <b>${escapeHtml(title)}</b>\n${escapeHtml(why)}`);
+          flagged.set(title, { nextLook: Date.now() + retryMs });
+          if (cards.some((c) => c.chatTitle === title && c.requestId === null)) return;
+          await settle(telegram, title);
+          const sent = await tell(`🚩 <b>Butuh perhatian</b> di <b>${escapeHtml(title)}</b>\n${escapeHtml(why)}`);
+          cards.push({ reqId: null, chatTitle: title, requestId: null, messageId: sent?.result?.message_id ?? null, at: Date.now() });
+          persist();
         };
         if (twins > 1) return problem('Ada beberapa chat dengan judul ini, jadi harus dibuka manual.', REMIND_EVERY_MS);
 
         const seen = await runGdcResult(['approve', title, '--return-to-prev', '--json'], APPROVE_TIMEOUT_MS);
         if (seen.warning) log(`Gemini watchdog: ${seen.warning}`);
         if (seen.status === 'awaiting_confirmation') {
-          flagged.set(title, { nextLook: Date.now() + REMIND_EVERY_MS, told: true });
+          flagged.set(title, { nextLook: Date.now() + REMIND_EVERY_MS });
           const card = { id: seen.request, context: seen.context, parts: seen.parts };
           if (await handleCard(title, card, seen.buttons)) flagged.delete(title);
         } else if (seen.status === 'no_approval_pending') {
@@ -166,7 +190,12 @@ export function createGeminiAdapter(options = {}) {
       const check = async () => {
         try {
           const { chats } = JSON.parse(await runGdc(['list-chats', '--json'], 60000));
-          await checkOpenChat(chats.find((c) => c.selected));
+          const open = chats.find((c) => c.selected);
+          await checkOpenChat(open);
+          // a chat that no longer waits was answered in Gemini or by an agent
+          for (const title of new Set(cards.map((c) => c.chatTitle))) {
+            if (title !== open?.title && !chats.some((c) => c.title === title && c.state === 'needs_attention')) await settle(telegram, title);
+          }
           const waiting = chats.filter((c) => c.state === 'needs_attention' && !c.selected).map((c) => c.title);
           for (const title of flagged.keys()) if (!waiting.includes(title)) flagged.delete(title);
           for (const title of new Set(waiting)) await checkFlaggedChat(title, chats.filter((c) => c.title === title).length);
@@ -285,41 +314,43 @@ export function createGeminiAdapter(options = {}) {
     async handleCallback(ctx) {
       if (!ctx.data.startsWith('gctl:')) return false;
       const [, action, reqId] = ctx.data.split(':');
-      const item = pendingApprovals.get(reqId);
-      if (!item) {
-        await ctx.telegram.answerCallbackQuery(ctx.cb.id, 'Permintaan ini sudah diproses atau kedaluwarsa.').catch(() => {});
+      const card = cards.find((c) => c.reqId === reqId);
+      const messageId = ctx.cb.message?.message_id;
+      if (!card) {
+        await ctx.telegram.answerCallbackQuery(ctx.cb.id, 'Udah diproses.').catch(() => {});
+        if (messageId) await ctx.telegram.removeMessage(messageId).catch(() => {});
         return true;
       }
-      pendingApprovals.delete(reqId);
-      if (action !== 'r') flagged.delete(item.chatTitle); // its next card is a new one
-
-      const chatId = ctx.cb.message?.chat?.id;
-      const threadId = ctx.cb.message?.message_thread_id || null;
+      if (card.busy) {
+        await ctx.telegram.answerCallbackQuery(ctx.cb.id, 'Lagi diproses.').catch(() => {});
+        return true;
+      }
       if (action === 'r') {
+        // remembered, so it is not asked again while the card is still there in Gemini
+        card.rejected = true;
+        card.messageId = null;
+        persist();
         await ctx.telegram.answerCallbackQuery(ctx.cb.id, 'Ditolak.').catch(() => {});
-        await ctx.telegram
-          .sendMessage(`❌ Ditolak untuk <b>${escapeHtml(item.chatTitle)}</b>.`, { chatId, threadId, parseMode: 'HTML' })
-          .catch(() => {});
+        if (messageId) await ctx.telegram.removeMessage(messageId, { fallback: '❌ Ditolak' }).catch(() => {});
         return true;
       }
 
-      await ctx.telegram.answerCallbackQuery(ctx.cb.id, `Menyetujui di ${item.chatTitle}...`).catch(() => {});
+      card.busy = true;
+      await ctx.telegram.answerCallbackQuery(ctx.cb.id, `Menyetujui di ${card.chatTitle}...`).catch(() => {});
       try {
-        const res = JSON.parse(await runGdc(approveArgs(item.chatTitle, item.requestId), APPROVE_TIMEOUT_MS));
-        await ctx.telegram
-          .sendMessage(
-            `✅ <b>ACC berhasil</b> di <b>${escapeHtml(res.windowTitle)}</b> (klik: ${escapeHtml(res.clicked?.label || 'Allow')})`,
-            { chatId, threadId, parseMode: 'HTML' }
-          )
-          .catch(() => {});
+        await runGdc(approveArgs(card.chatTitle, card.requestId), APPROVE_TIMEOUT_MS);
+        flagged.delete(card.chatTitle); // its next card is a new one
+        await drop(ctx.telegram, card);
       } catch (e) {
-        await ctx.telegram
-          .sendMessage(`⚠️ Gagal klik ACC di <b>${escapeHtml(item.chatTitle)}</b>: ${escapeHtml(e.message)}`, {
-            chatId,
-            threadId,
-            parseMode: 'HTML',
-          })
-          .catch(() => {});
+        delete card.busy;
+        if (messageId) {
+          await ctx.telegram
+            .editMessageText(messageId, `⚠️ Gagal klik ACC di <b>${escapeHtml(card.chatTitle)}</b>: ${escapeHtml(e.message.slice(0, 300))}`, {
+              parseMode: 'HTML',
+              replyMarkup: ctx.cb.message.reply_markup,
+            })
+            .catch(() => {});
+        }
       }
       return true;
     },

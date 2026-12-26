@@ -35,13 +35,20 @@ else console.log(JSON.stringify({ ok: true, windowTitle: 'Alpha', clicked: { lab
   return { bin, calls: () => (fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n').map((l) => JSON.parse(l)) : []) };
 }
 
-function start(t, ctl) {
+function start(t, ctl, state = {}) {
   const sent = [];
-  const telegram = { sendMessage: async (text, opts) => void sent.push({ text, ...opts }), answerCallbackQuery: async () => {} };
+  const removed = [];
+  const edited = [];
+  const telegram = {
+    sendMessage: async (text, opts) => ({ ok: true, result: { message_id: sent.push({ text, ...opts }) } }),
+    removeMessage: async (id) => void removed.push(id),
+    editMessageText: async (id, text) => void edited.push({ id, text }),
+    answerCallbackQuery: async () => {},
+  };
   const adapter = createGeminiAdapter({ cliBin: ctl.bin, watchdog: { enabled: true, intervalMs: 50, allowlistFolders: ['orca', 'my-app'], allowOrcaRepl: true } });
-  adapter.startBackground({ route: { id: 'gemini', threadId: 1 }, telegram, log: () => {} });
+  adapter.startBackground({ route: { id: 'gemini', threadId: 1 }, telegram, state, log: () => {} });
   t.after(() => adapter.stopBackground());
-  return { adapter, telegram, sent };
+  return { adapter, telegram, sent, removed, edited, state };
 }
 
 test('the watchdog does not block the daemon while Gemini is being read', async (t) => {
@@ -77,12 +84,51 @@ test('an ACC tap approves the request that was shown', async (t) => {
   assert.deepEqual(approve, ['approve', 'Alpha', '--yes', '--request', 'abc123', '--return-to-prev', '--json']);
 });
 
-test('Auto-ACC approves a folder on the list, by the id of that request, and says so', async (t) => {
+test('Auto-ACC approves a folder on the list, by the id of that request, without a message', async (t) => {
   const ctl = fakeCtl(t, { slowMs: 0, approval: { id: 'abc123', context: 'Allow access to orca?', parts: ['Allow access to orca?'] } });
   const { sent } = start(t, ctl);
-  for (let i = 0; i < 100 && sent.length === 0; i++) await sleep(50);
-  assert.match(sent[0].text, /Auto-ACC/);
+  await until(() => ctl.calls().some((c) => c[0] === 'approve'));
+  await sleep(200);
   assert.deepEqual(ctl.calls().find((c) => c[0] === 'approve'), ['approve', 'Alpha', '--yes', '--request', 'abc123', '--return-to-prev', '--json']);
+  assert.equal(sent.length, 0);
+});
+
+const tap = (m, action = 0) => ({ data: m.replyMarkup.inline_keyboard[0][action].callback_data, cb: { id: 'x', message: { message_id: 1 } } });
+
+test('the message goes away once it is approved, and says so when that failed', async (t) => {
+  const peek = { Other: card('r2', 'Allow access to secrets?') };
+  const good = start(t, fakeCtl(t, { slowMs: 0, flagged: ['Other'], peek }));
+  await until(() => good.sent.length);
+  await good.adapter.handleCallback({ ...tap(good.sent[0]), telegram: good.telegram });
+  assert.deepEqual(good.removed, [1]);
+  assert.equal(good.sent.length, 1, 'no second message');
+
+  const bad = start(t, fakeCtl(t, { slowMs: 0, flagged: ['Other'], peek, approveFails: true }));
+  await until(() => bad.sent.length);
+  await bad.adapter.handleCallback({ ...tap(bad.sent[0]), telegram: bad.telegram });
+  assert.match(bad.edited[0].text, /Gagal/);
+  assert.deepEqual(bad.removed, []);
+});
+
+test('a request settled outside Telegram takes its message along, also after a restart', async (t) => {
+  const saved = (title) => ({ adapterState: { gemini: { cards: [{ reqId: 'q', chatTitle: title, requestId: 'r9', messageId: 77, at: Date.now() }] } } });
+  for (const title of ['Gone', 'Alpha']) {
+    const { removed, state } = start(t, fakeCtl(t, { slowMs: 0 }), saved(title));
+    await until(() => removed.length);
+    assert.deepEqual(removed, [77], title);
+    assert.deepEqual(state.adapterState.gemini.cards, []);
+  }
+});
+
+test('a rejected request is not asked again', async (t) => {
+  const ctl = fakeCtl(t, { slowMs: 0, approval: { id: 'abc123', context: 'x', parts: ['x'] } });
+  const { adapter, telegram, sent, removed } = start(t, ctl);
+  await until(() => sent.length);
+  await adapter.handleCallback({ ...tap(sent[0], 1), telegram });
+  assert.deepEqual(removed, [1]);
+  await sleep(300);
+  assert.equal(sent.length, 1);
+  assert.ok(!ctl.calls().some((c) => c[0] === 'approve'));
 });
 
 test('Auto-ACC only covers cards that match a rule as a whole', () => {
@@ -121,7 +167,7 @@ test('flagged chats that are not open are checked too', async (t) => {
     peek: { Listed: card('r1', 'Allow access to orca?'), Other: card('r2', 'Allow access to secrets?'), Question: { ok: false, status: 'no_approval_pending' } },
   });
   const { adapter, telegram, sent } = start(t, ctl);
-  await until(() => sent.length >= 3);
+  await until(() => sent.length >= 2);
   const approvals = () => ctl.calls().filter((c) => c[0] === 'approve' && c.includes('--yes'));
   assert.deepEqual(approvals()[0], ['approve', 'Listed', '--yes', '--request', 'r1', '--return-to-prev', '--json']);
   assert.ok(approvals().every((c) => c[1] === 'Listed'), 'only the listed folder is approved without asking');

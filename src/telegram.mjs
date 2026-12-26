@@ -47,6 +47,20 @@ export class TelegramClient {
     });
   }
 
+  async editMessageText(messageId, text, { chatId = this.chatId, parseMode = null, replyMarkup = null } = {}) {
+    const payload = { chat_id: chatId, message_id: messageId, text: String(text) };
+    if (parseMode) payload.parse_mode = parseMode;
+    if (replyMarkup) payload.reply_markup = replyMarkup;
+    return this.api('editMessageText', payload);
+  }
+
+  /** Removes a message of the bot. Telegram refuses after 48 hours: then it shrinks to `fallback`, without buttons. */
+  async removeMessage(messageId, { chatId = this.chatId, fallback = '✅' } = {}) {
+    const res = await this.api('deleteMessage', { chat_id: chatId, message_id: messageId });
+    if (res.ok || /not found/i.test(res.description || '')) return res;
+    return this.editMessageText(messageId, fallback, { chatId });
+  }
+
   async createForumTopic(name, chatId = this.chatId) {
     return this.api('createForumTopic', { chat_id: chatId, name });
   }
