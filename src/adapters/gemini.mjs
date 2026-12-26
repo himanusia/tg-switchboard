@@ -142,7 +142,7 @@ export function createGeminiAdapter(options = {}) {
             },
           }
         );
-        cards.push({ reqId, chatTitle: title, requestId: id, messageId: sent?.result?.message_id ?? null, at: Date.now() });
+        cards.push({ reqId, chatTitle: title, requestId: id, context: context.slice(0, 700), messageId: sent?.result?.message_id ?? null, at: Date.now() });
         persist();
         return false;
       };
@@ -169,10 +169,10 @@ export function createGeminiAdapter(options = {}) {
           if (cards.some((c) => c.chatTitle === title && c.requestId === null)) return;
           await settle(telegram, title);
           const sent = await tell(`🚩 <b>Butuh perhatian</b> di <b>${escapeHtml(title)}</b>\n${escapeHtml(why)}`);
-          cards.push({ reqId: null, chatTitle: title, requestId: null, messageId: sent?.result?.message_id ?? null, at: Date.now() });
+          cards.push({ reqId: null, chatTitle: title, requestId: null, context: why, messageId: sent?.result?.message_id ?? null, at: Date.now() });
           persist();
         };
-        if (twins > 1) return problem('Ada beberapa chat dengan judul ini, jadi harus dibuka manual.', REMIND_EVERY_MS);
+        if (twins > 1) return problem(`Ada ${twins} chat dengan judul ini yang nunggu, jadi harus dibuka manual.`, REMIND_EVERY_MS);
 
         const seen = await runGdcResult(['approve', title, '--return-to-prev', '--json'], APPROVE_TIMEOUT_MS);
         if (seen.warning) log(`Gemini watchdog: ${seen.warning}`);
@@ -180,6 +180,8 @@ export function createGeminiAdapter(options = {}) {
           flagged.set(title, { nextLook: Date.now() + REMIND_EVERY_MS });
           const card = { id: seen.request, context: seen.context, parts: seen.parts };
           if (await handleCard(title, card, seen.buttons)) flagged.delete(title);
+        } else if (seen.status === 'session_error') {
+          await problem(`Sesinya error: ${seen.error}. Kerjaannya berhenti, lanjutin di chat baru.`, REMIND_EVERY_MS);
         } else if (seen.status === 'no_approval_pending') {
           await problem('Bukan kartu izin, kemungkinan pertanyaan. Jawab langsung di Gemini.', REMIND_EVERY_MS);
         } else {
@@ -198,7 +200,7 @@ export function createGeminiAdapter(options = {}) {
           }
           const waiting = chats.filter((c) => c.state === 'needs_attention' && !c.selected).map((c) => c.title);
           for (const title of flagged.keys()) if (!waiting.includes(title)) flagged.delete(title);
-          for (const title of new Set(waiting)) await checkFlaggedChat(title, chats.filter((c) => c.title === title).length);
+          for (const title of new Set(waiting)) await checkFlaggedChat(title, waiting.filter((t) => t === title).length);
           lastError = null;
         } catch (e) {
           if (e.message !== lastError) log(`Gemini watchdog: ${e.message}`);
