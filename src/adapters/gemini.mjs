@@ -83,6 +83,15 @@ export function classifyApproval(parts = [], { allowlistFolders = [], allowOrcaR
   return { allowed: false };
 }
 
+/** Chats with the same title get gemini-desktop-ctl's own names for them: "Title#1" is the top one. */
+export function nameTwins(chats) {
+  const total = Map.groupBy(chats, (c) => c.title);
+  return chats.map((c) => {
+    const twins = total.get(c.title);
+    return twins.length > 1 ? { ...c, title: `${c.title}#${twins.indexOf(c) + 1}` } : c;
+  });
+}
+
 const approveArgs = (title, requestId) => ['approve', title, '--yes', '--request', requestId, '--return-to-prev', '--json'];
 
 export function createGeminiAdapter(options = {}) {
@@ -162,6 +171,15 @@ export function createGeminiAdapter(options = {}) {
         allowPlainScripts: Boolean(watchdogCfg.allowPlainScripts),
         allowInternet: Boolean(watchdogCfg.allowInternet),
       });
+      // Chats of an unattended job: its own manager gives up on a card nobody may approve, so the owner is not asked.
+      const unattended = (title) =>
+        (watchdogCfg.unattendedFiles || []).some((file) => {
+          try {
+            return JSON.parse(fs.readFileSync(expandHome(file), 'utf8')).includes(title.replace(/#\d+$/, ''));
+          } catch {
+            return false;
+          }
+        });
       let lastSidebar = null;
       let lastFullRead = 0;
       let lastError = null;
@@ -181,6 +199,11 @@ export function createGeminiAdapter(options = {}) {
           } catch (e) {
             log(`Gemini Auto-ACC failed in "${title}": ${e.message}`);
           }
+        }
+        if (unattended(title)) {
+          log(`Gemini left "${title}" to its manager: ${context.slice(0, 200)}`);
+          await settle(telegram, title);
+          return false;
         }
         await settle(telegram, title, id);
         const known = cards.find((c) => c.chatTitle === title && c.requestId === id);
@@ -213,26 +236,26 @@ export function createGeminiAdapter(options = {}) {
         const status = JSON.parse(await runGdc(['status', '--json'], 60000));
         lastSidebar = sidebar;
         lastFullRead = Date.now();
-        const title = (status.activeChat?.title || status.window?.title || 'Gemini').replace(/^Gemini\s+[—-]\s+/i, '').trim();
+        const shown = (status.activeChat?.title || status.window?.title || 'Gemini').replace(/^Gemini\s+[—-]\s+/i, '').trim();
+        const title = open?.title.replace(/#\d+$/, '') === shown ? open.title : shown;
         if (!status.approvalPending) return settle(telegram, title);
         // The next card of the same task may come right after an approval.
         if (await handleCard(title, status.approvalRequest, status.approvalButtons || [])) lastSidebar = null;
       };
 
       /** Reading a card in another chat means opening that chat for a moment, so do it once per flag, not every round. */
-      const checkFlaggedChat = async (title, twins) => {
+      const checkFlaggedChat = async (title) => {
         const known = flagged.get(title);
         if (known && Date.now() < known.nextLook) return;
         const problem = async (why, retryMs) => {
           flagged.set(title, { nextLook: Date.now() + retryMs });
           if (cards.some((c) => c.chatTitle === title && c.requestId === null)) return;
           await settle(telegram, title);
+          if (unattended(title)) return log(`Gemini left "${title}" to its manager: ${why}`);
           const sent = await tell(`🚩 <b>Butuh perhatian</b> di <b>${escapeHtml(title)}</b>\n${escapeHtml(why)}`);
           cards.push({ reqId: null, chatTitle: title, requestId: null, context: why, messageId: sent?.result?.message_id ?? null, at: Date.now() });
           persist();
         };
-        if (twins > 1) return problem(`Ada ${twins} chat dengan judul ini yang nunggu, jadi harus dibuka manual.`, REMIND_EVERY_MS);
-
         const seen = await runGdcResult(['approve', title, '--return-to-prev', '--json'], APPROVE_TIMEOUT_MS);
         if (seen.warning) log(`Gemini watchdog: ${seen.warning}`);
         if (seen.status === 'awaiting_confirmation') {
@@ -250,7 +273,7 @@ export function createGeminiAdapter(options = {}) {
 
       const check = async () => {
         try {
-          const { chats } = JSON.parse(await runGdc(['list-chats', '--json'], 60000));
+          const chats = nameTwins(JSON.parse(await runGdc(['list-chats', '--json'], 60000)).chats);
           const open = chats.find((c) => c.selected);
           await checkOpenChat(open);
           // a chat that no longer waits was answered in Gemini or by an agent
@@ -259,7 +282,7 @@ export function createGeminiAdapter(options = {}) {
           }
           const waiting = chats.filter((c) => c.state === 'needs_attention' && !c.selected).map((c) => c.title);
           for (const title of flagged.keys()) if (!waiting.includes(title)) flagged.delete(title);
-          for (const title of new Set(waiting)) await checkFlaggedChat(title, waiting.filter((t) => t === title).length);
+          for (const title of new Set(waiting)) await checkFlaggedChat(title);
           lastError = null;
         } catch (e) {
           if (e.message !== lastError) log(`Gemini watchdog: ${e.message}`);

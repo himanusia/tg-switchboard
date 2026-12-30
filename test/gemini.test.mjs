@@ -35,7 +35,7 @@ else console.log(JSON.stringify({ ok: true, windowTitle: 'Alpha', clicked: { lab
   return { bin, calls: () => (fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n').map((l) => JSON.parse(l)) : []) };
 }
 
-function start(t, ctl, state = {}) {
+function start(t, ctl, state = {}, watchdog = {}) {
   const sent = [];
   const removed = [];
   const edited = [];
@@ -45,7 +45,7 @@ function start(t, ctl, state = {}) {
     editMessageText: async (id, text) => void edited.push({ id, text }),
     answerCallbackQuery: async () => {},
   };
-  const adapter = createGeminiAdapter({ cliBin: ctl.bin, watchdog: { enabled: true, intervalMs: 50, allowlistFolders: ['orca', 'my-app'], allowOrcaRepl: true } });
+  const adapter = createGeminiAdapter({ cliBin: ctl.bin, watchdog: { enabled: true, intervalMs: 50, allowlistFolders: ['orca', 'my-app'], allowOrcaRepl: true, ...watchdog } });
   adapter.startBackground({ route: { id: 'gemini', threadId: 1 }, telegram, state, log: () => {} });
   t.after(() => adapter.stopBackground());
   return { adapter, telegram, sent, removed, edited, state };
@@ -197,11 +197,10 @@ test('a flagged chat is opened once, not every round', async (t) => {
 });
 
 test('a flagged chat that cannot be opened is still reported, once', async (t) => {
-  const ctl = fakeCtl(t, { slowMs: 0, flagged: ['Other', 'Twin', 'Twin'], peek: { Other: { ok: false, error: 'window 7 of Gemini is on another Space' } } });
+  const ctl = fakeCtl(t, { slowMs: 0, flagged: ['Other'], peek: { Other: { ok: false, error: 'window 7 of Gemini is on another Space' } } });
   const { sent } = start(t, ctl);
   await until(() => ctl.calls().filter((c) => c[0] === 'list-chats').length >= 5);
-  assert.deepEqual(sent.map((m) => /<b>(\w+)<\/b>\n/.exec(m.text)?.[1]).sort(), ['Other', 'Twin']);
-  assert.ok(!ctl.calls().some((c) => c[1] === 'Twin'), 'two chats with one title cannot be told apart');
+  assert.deepEqual(sent.map((m) => /<b>(\w+)<\/b>\n/.exec(m.text)?.[1]), ['Other']);
 });
 
 test('the folder card as Gemini shows it now follows the folder rule', () => {
@@ -262,4 +261,26 @@ test('single Orca commands are allowed by default', () => {
     assert.equal(ok(cmd), false, cmd);
   }
   assert.equal(classifyApproval(['Run Command', 'orca worktree list'], {}).allowed, false);
+});
+
+test('chats with the same title are each opened by number', async (t) => {
+  const peek = { 'Twin#1': card('r1', 'Allow access to orca?'), 'Twin#2': card('r2', 'Allow access to secrets?') };
+  const ctl = fakeCtl(t, { slowMs: 0, flagged: ['Twin', 'Twin'], peek });
+  const { sent } = start(t, ctl);
+  await until(() => sent.length);
+  assert.match(sent[0].text, /Twin#2/);
+  const approved = ctl.calls().filter((c) => c.includes('--yes'));
+  assert.ok(approved.length && approved.every((c) => c[1] === 'Twin#1' && c.includes('r1')));
+});
+
+test('an unattended job never writes to Telegram, and nothing outside the rules is approved for it', async (t) => {
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tgs-')), 'titles.json');
+  fs.writeFileSync(file, JSON.stringify(['Job']));
+  const peek = { 'Job#1': card('r1', 'Allow access to secrets?'), 'Job#2': card('r2', 'Allow access to orca?') };
+  const ctl = fakeCtl(t, { slowMs: 0, flagged: ['Job', 'Job'], peek });
+  const saved = { adapterState: { gemini: { cards: [{ reqId: 'q', chatTitle: 'Job#1', requestId: 'r1', messageId: 77, at: Date.now() }] } } };
+  const { sent, removed } = start(t, ctl, saved, { unattendedFiles: [file] });
+  await until(() => ctl.calls().some((c) => c.includes('--yes')) && removed.length);
+  assert.deepEqual([sent, removed], [[], [77]]);
+  assert.ok(ctl.calls().filter((c) => c.includes('--yes')).every((c) => c.includes('r2')));
 });
