@@ -148,3 +148,34 @@ test('LocalBus serves /health, /routes, and POST /send', async () => {
     await bus.stop();
   }
 });
+
+test('a tick button flips between ⬜ and ✅, keeps its neighbours, and remembers the state', async () => {
+  const state = {};
+  let saved = 0;
+  const edits = [];
+  const telegram = {
+    async answerCallbackQuery() {
+      return { ok: true };
+    },
+    async editReplyMarkup(id, markup) {
+      edits.push(markup.inline_keyboard);
+      return { ok: true };
+    },
+  };
+  const router = new SwitchboardRouter({ telegram, state, saveState: () => saved++, log: () => {} });
+  const copy = { text: 'Copy', copy_text: { text: 'x' } };
+  const tap = (text) =>
+    router.handleCallback({
+      id: '1',
+      data: 'tick:video:a',
+      message: { message_id: 7, chat: { id: -1 }, reply_markup: { inline_keyboard: [[copy], [{ text, callback_data: 'tick:video:a' }]] } },
+    });
+  await tap('⬜ Uploaded');
+  assert.equal(edits[0][1][0].text, '✅ Uploaded');
+  assert.deepEqual(edits[0][0][0], copy);
+  assert.ok(state.ticks['video:a']);
+  await tap('✅ Uploaded');
+  assert.equal(edits[1][1][0].text, '⬜ Uploaded');
+  assert.equal(state.ticks['video:a'], undefined);
+  assert.equal(saved, 2);
+});

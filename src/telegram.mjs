@@ -54,6 +54,10 @@ export class TelegramClient {
     return this.api('editMessageText', payload);
   }
 
+  async editReplyMarkup(messageId, replyMarkup, { chatId = this.chatId } = {}) {
+    return this.api('editMessageReplyMarkup', { chat_id: chatId, message_id: messageId, reply_markup: replyMarkup });
+  }
+
   /** Removes a message of the bot. Telegram refuses after 48 hours: then it shrinks to `fallback`, without buttons. */
   async removeMessage(messageId, { chatId = this.chatId, fallback = '✅' } = {}) {
     const res = await this.api('deleteMessage', { chat_id: chatId, message_id: messageId });

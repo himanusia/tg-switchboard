@@ -139,6 +139,8 @@ export class SwitchboardRouter {
       });
     }
 
+    if (data.startsWith('tick:')) return this.handleTick(cb, data);
+
     for (const route of this.routes) {
       if (typeof route.instance.handleCallback === 'function') {
         const handled = await route.instance.handleCallback({
@@ -153,5 +155,30 @@ export class SwitchboardRouter {
         if (handled) return;
       }
     }
+  }
+
+  /**
+   * Checkbox button: any tool sends `callback_data: "tick:<key>"` with a label starting with ⬜, and a tap flips it to ✅ and
+   * back. The state lives in `ticks` of the state file: `{ "<key>": "<when it was ticked>" }`.
+   */
+  async handleTick(cb, data) {
+    const key = data.slice('tick:'.length);
+    const rows = cb.message?.reply_markup?.inline_keyboard || [];
+    const button = rows.flat().find((b) => b.callback_data === data);
+    if (!key || !button) return this.telegram.answerCallbackQuery(cb.id);
+    const done = !button.text.startsWith('✅');
+    const inline_keyboard = rows.map((row) =>
+      row.map((b) => (b.callback_data === data ? { ...b, text: `${done ? '✅' : '⬜'} ${b.text.replace(/^(✅|⬜)\s*/u, '')}` } : b))
+    );
+    const res = await this.telegram.editReplyMarkup(cb.message.message_id, { inline_keyboard }, { chatId: cb.message.chat.id });
+    if (!res.ok && !/not modified/i.test(res.description || '')) {
+      this.log(`Tick "${key}" failed: ${res.description}`);
+      return this.telegram.answerCallbackQuery(cb.id, 'Gagal, coba lagi.');
+    }
+    this.state.ticks = { ...this.state.ticks };
+    if (done) this.state.ticks[key] = new Date().toISOString();
+    else delete this.state.ticks[key];
+    this.saveState(this.state);
+    return this.telegram.answerCallbackQuery(cb.id, done ? '✅' : '⬜');
   }
 }

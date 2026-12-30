@@ -26,6 +26,7 @@ Telegram Bot (@your_bot, single getUpdates poller)
   - `cli` — Pipe incoming messages to any local script or CLI tool via stdin/env and return stdout.
   - `orca` — Control local Orca workspaces, worktrees, and terminals directly over Orca's Unix-socket RPC (`status`, `worktrees`, `terminals`, `use`, `read`, `send`, `exec`).
   - `gemini` — Optional bridge for Gemini Desktop (`gemini-desktop-ctl`) with configurable Auto-ACC allowlist watchdog for all chats flagged "Needs attention" (it opens a flagged chat briefly to read the card, then switches back) and inline Telegram `✅ ACC` / `❌ Tolak` buttons. Each request is one message, deleted as soon as it is settled: tapped, approved by an agent, or answered in Gemini itself. `watchdog.unattendedFiles` lists JSON files with chat titles of jobs that run without their owner: a card there that no rule covers is only logged, and the job's own manager has to give up on it.
+- **Checkbox buttons:** A button with `callback_data: "tick:<key>"` and a label like `⬜ Done` flips to `✅ Done` and back on every tap. The ticked keys are kept under `ticks` in the state file.
 - **Local HTTP & SSE Bus:** Any local script can send messages (`POST /send`) or subscribe to incoming topic updates (`GET /events?threadId=...`) without touching Telegram API directly.
 - **Zero external dependencies:** Pure Node.js 18+ ESM.
 
