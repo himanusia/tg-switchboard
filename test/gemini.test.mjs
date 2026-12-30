@@ -284,3 +284,14 @@ test('an unattended job never writes to Telegram, and nothing outside the rules 
   assert.deepEqual([sent, removed], [[], [77]]);
   assert.ok(ctl.calls().filter((c) => c.includes('--yes')).every((c) => c.includes('r2')));
 });
+
+test('the Indonesian command card follows the same rules', () => {
+  const note = 'Tinjau tindakan dan info yang mungkin Anda anggap sensitif. Tinjau risiko';
+  const rules = { allowOrcaRepl: true, allowOrcaCommands: true };
+  const ok = (cmd, last = note) => classifyApproval(['Perintah', cmd, last], rules).allowed;
+  assert.equal(ok('ORCA_RUNTIME_JSON="/Users/me/Library/Application Support/orca/orca-runtime.json" /opt/homebrew/bin/node /tmp/orca-rpc.js repl'), true);
+  assert.equal(ok('/opt/homebrew/bin/node /tmp/orca-rpc.js repl'), true);
+  assert.equal(ok('rm -rf /tmp/x'), false);
+  assert.equal(ok('/opt/homebrew/bin/node /tmp/orca-rpc.js repl; rm -rf /tmp/x'), false);
+  assert.equal(ok('/opt/homebrew/bin/node /tmp/orca-rpc.js repl', `${note} && rm x`), false);
+});

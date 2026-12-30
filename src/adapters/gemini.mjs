@@ -19,6 +19,8 @@ const RETRY_OPEN_MS = 60000;
 const ORCA_REPL_RE =
   /^ORCA_RUNTIME_JSON=("[^"$`\\\n]*"|'[^'\n]*'|[\w./~-]+) +([\w./~-]*\/)?node +([\w./~-]*\/)?orca-rpc\.js +repl( +[\w./~=-]+)*$/;
 
+const COMMAND_HEAD_RE = /^(run command|perintah)$/i;
+const REVIEW_NOTE_RE = /^Tinjau tindakan dan info yang mungkin Anda anggap sensitif\.( Tinjau risiko)?$/;
 const REMOTE_RE = /^Let Gemini run this task on a remote computer with network access\?$/i;
 const REMOTE_NOTE_RE = /^This chat includes information from your Mac\. Because your remote computer has network access/i;
 const PLAIN_SCRIPT_RE = /^python3 - ?<< ?'?(EOF|PY)'?\s[\s\S]*\s\1$/;
@@ -46,12 +48,14 @@ const ORCA_REMOVE_RE = /\b(remove|kill|reset|destroy|close|stop)\b/i;
  */
 export function classifyApproval(parts = [], { allowlistFolders = [], allowOrcaRepl = false, allowOrcaCommands = false, allowPlainScripts = false, allowInternet = false } = {}) {
   const texts = parts.map((t) => String(t).replace(/[\u2066-\u2069]/g, '').trim());
+  // Gemini's own line under a command; it says nothing about the command.
+  if (REVIEW_NOTE_RE.test(texts.at(-1))) texts.pop();
 
-  if (allowOrcaRepl && /^run command$/i.test(texts.at(-2) || '') && ORCA_REPL_RE.test(texts.at(-1))) {
+  if (allowOrcaRepl && COMMAND_HEAD_RE.test(texts.at(-2) || '') && ORCA_REPL_RE.test(texts.at(-1))) {
     return { allowed: true, reason: 'Orca REPL persistent bridge' };
   }
 
-  if (allowOrcaCommands && /^run command$/i.test(texts.at(-2) || '') && ORCA_COMMAND_RE.test(texts.at(-1))) {
+  if (allowOrcaCommands && COMMAND_HEAD_RE.test(texts.at(-2) || '') && ORCA_COMMAND_RE.test(texts.at(-1))) {
     const cmd = texts.at(-1).replace(/^ORCA_RUNTIME_JSON=("[^"]*"|'[^']*'|\S+) +/, '');
     if (harmless(cmd) && !ORCA_REMOVE_RE.test(cmd)) return { allowed: true, reason: 'Perintah Orca' };
   }
